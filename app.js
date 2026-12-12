@@ -5,7 +5,7 @@
    Todos los datos se guardan en este dispositivo (localStorage).
    ========================================================= */
 
-const APP_VERSION = '2.1.0';
+const APP_VERSION = '2.2.0';
 const STORE_KEY = 'misFinanzas.v1'; // misma clave: los datos de la v1 se migran solos
 const RATES_URL = { dolares: 'https://ve.dolarapi.com/v1/dolares', euros: 'https://ve.dolarapi.com/v1/euros' };
 const RATES_MAX_AGE = 3 * 3600e3; // actualizar tasas si tienen más de 3 horas
@@ -295,6 +295,7 @@ function accountBalance(id) {
   for (const t of state.txs) {
     if (t.type === 'ingreso' && t.accountId === id) b += t.amount;
     else if (t.type === 'gasto' && t.accountId === id) b -= t.amount;
+    else if (t.type === 'ajuste' && t.accountId === id) b += t.amount; // con signo
     else if (t.type === 'transferencia') {
       if (t.accountId === id) b -= t.amount;
       if (t.toAccountId === id) b += t.toAmount ?? t.amount;
@@ -343,6 +344,11 @@ function txItem(t) {
     sub = `${accName(t.accountId)} → ${accName(t.toAccountId)}`;
     amt = money(t.amount, t.currency);
     if (acc(t.toAccountId) && acc(t.toAccountId).currency !== t.currency) amt += ` → ${money(t.toAmount, acc(t.toAccountId).currency)}`;
+  } else if (t.type === 'ajuste') {
+    icon = '⚖️'; title = 'Ajuste de saldo';
+    sub = accName(t.accountId);
+    amt = signed(t.amount, t.currency);
+    cls = t.amount > 0 ? 'pos' : '';
   } else {
     const c = cat(t.categoryId);
     icon = c?.icon || '❔'; title = c?.name || 'Sin categoría';
@@ -406,6 +412,10 @@ const HOME = {
         </button>
         <button type="submit" class="quick-go">Ir</button>
       </form>
+      <button type="button" class="btn paste-btn" data-action="paste-notif">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M8 5H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2"/></svg>
+        Pegar notificación del banco o Binance
+      </button>
     </div>`;
   },
   month() {
@@ -767,7 +777,8 @@ function viewCuentas() {
     <div class="big ${usd < 0 ? 'neg' : ''}">${esc(money(inDisp(usd)))}</div>
     <div class="sub">Lo que tienes menos lo que debes en tarjetas${missing ? ' · falta la tasa de alguna moneda' : ''}</div>${curSwitch()}</div>`;
   if (normal.length) html += `<div class="card list-card">${normal.map(row).join('')}</div>`;
-  html += `<button type="button" class="btn primary" data-action="new-account">Agregar cuenta</button>`;
+  html += `<button type="button" class="btn primary" data-action="adjust-picker">Cuadrar saldos con el banco</button>
+    <button type="button" class="btn" data-action="new-account">Agregar cuenta</button>`;
   if (goals.length) html += `<div class="section-title">Metas y apartados · ${esc(money(inDisp(apartadoUSD)))} (no suman al balance)</div><div class="card list-card">${goals.map(row).join('')}</div>`;
   html += `<p class="hint">💡 Para pagar tu tarjeta, cambiar dólares a bolívares o pasar a Binance, registra una <b>Transferencia</b>: así no cuenta como gasto. Si las monedas son distintas, la app te pide cuánto recibiste.</p>`;
   return html;
@@ -1067,10 +1078,198 @@ function parseQuick(text) {
   return out;
 }
 
+/* ---- Notificaciones del banco / Binance (SMS, correo o push copiados) ---- */
+
+const BANKS = [
+  ['banesco', ['banesco']], ['mercantil', ['mercantil']], ['provincial', ['provincial', 'bbva']],
+  ['venezuela', ['bdv', 'banco de venezuela', 'bco de vzla', 'bcodevenezuela']], ['bnc', ['bnc', 'nacional de credito']],
+  ['bancamiga', ['bancamiga']], ['bicentenario', ['bicentenario']], ['tesoro', ['banco del tesoro', 'tesoro']],
+  ['exterior', ['exterior']], ['plaza', ['banco plaza']], ['sofitasa', ['sofitasa']], ['banplus', ['banplus']],
+  ['100%', ['100% banco', '100 banco']], ['activo', ['banco activo']], ['caroni', ['caroni']], ['bfc', ['bfc', 'fondo comun']],
+  ['binance', ['binance']], ['zinli', ['zinli']], ['paypal', ['paypal']], ['wally', ['wally']], ['zelle', ['zelle']],
+  ['reserve', ['reserve']], ['airtm', ['airtm']], ['kontigo', ['kontigo']],
+];
+const MERCHANT_KEYWORDS = {
+  salud: ['farmatodo', 'locatel', 'farmacia', 'farmahorro', 'xana'],
+  mercado: ['gama', 'madeirense', 'plaza s', 'plazas', 'excelsior', 'forum', 'luvebras', 'unicasa', 'hiper', 'automercado', 'supermercado', 'bodegon', 'makro', 'el patio'],
+  comida: ['mcdonald', 'wendy', 'arturo', 'burger', 'pizza', 'kfc', 'subway', 'tropi', 'church', 'restaurant', 'cafe', 'panaderia', 'pedidosya', 'yummy food'],
+  transporte: ['pdv', 'estacion de servicio', 'gasolinera', 'uber', 'ridery', 'yummy rides', 'peaje', 'estacionamiento'],
+  'telefono e internet': ['cantv', 'movistar', 'digitel', 'movilnet', 'inter ', 'simple tv', 'netuno', 'airtek', 'fibex', 'thundernet'],
+  suscripciones: ['netflix', 'spotify', 'youtube', 'disney', 'apple.com', 'icloud', 'openai', 'google'],
+  servicios: ['corpoelec', 'hidrocapital', 'hidrolago', 'aseo urbano'],
+};
+
+function looksLikeNotification(text) {
+  const t = norm(text);
+  return t.length > 35 || /\bref|pago ?movil|tdd|tdc|abono|debito|credito|acredit|transferencia|\btarjeta|binance|zinli|banesco|mercantil|bdv|provincial/.test(t);
+}
+
+/** Interpreta un SMS/correo/push del banco. Devuelve datos para el formulario + referencia. */
+function parseNotification(text) {
+  const raw = text.replace(/\s+/g, ' ').trim();
+  const t = norm(raw);
+  const out = {};
+  // Tipo: el primer verbo que aparezca manda
+  const inc = t.search(/recib|abono|acredit|credito a su|credito en su|te enviaron|ha recibido|deposito recibido|transferencia recibida|reintegro|devolucion|reembolso|cobro recibido|received|deposit/);
+  const exp = t.search(/compra|consumo|debito|debitado|cargo|retiro|enviaste|enviado|has enviado|pagaste|realizaste un pago|pago realizado|pago a |transferencia enviada|transferiste|pago de |sent|withdraw|purchase/);
+  out.type = inc >= 0 && (exp < 0 || inc < exp) ? 'ingreso' : 'gasto';
+  // Monto pegado a un símbolo de moneda (evita teléfonos y referencias)
+  const curOf = s => { s = norm(s).replace(/\./g, ''); return /^(bs|bss|ves|bsd|bsf)$/.test(s) ? 'VES' : s === 'usdt' ? 'USDT' : /^(usd|\$|us\$|dolares)$/.test(s) ? 'USD' : /^(eur|€|euros)$/.test(s) ? 'EUR' : null; };
+  const num = '(\\d{1,3}(?:[.,]\\d{3})+(?:[.,]\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?)';
+  let m = raw.match(new RegExp(`(bs\\.?\\s?s?\\.?|ves|usdt|us\\$|usd|\\$|eur|€)\\s*${num}`, 'i'));
+  let cur = null, amount = NaN;
+  if (m) { cur = curOf(m[1].replace(/\s/g, '')); amount = parseAmount(m[2]); }
+  if (!(amount > 0)) {
+    m = raw.match(new RegExp(`${num}\\s*(bs\\.?|ves|usdt|usd|dolares|eur|euros)\\b`, 'i'));
+    if (m) { amount = parseAmount(m[1]); cur = curOf(m[2]); }
+  }
+  if (!(amount > 0)) { const q = parseQuick(raw); amount = q.amount; cur = cur || null; }
+  if (amount > 0) out.amount = amount;
+  // Cuenta: por nombre del banco que aparezca, luego por moneda
+  const accs = state.accounts.filter(a => !isApartado(a));
+  let account = null;
+  for (const [key, words] of BANKS) {
+    if (words.some(w => t.includes(w))) {
+      account = accs.find(a => norm(a.name).includes(key) || words.some(w => norm(a.name).includes(w)));
+      if (account) break;
+      if (!cur && ['binance'].includes(key)) cur = 'USDT';
+      if (!cur && ['zinli', 'paypal', 'wally', 'zelle', 'reserve', 'airtm', 'kontigo'].includes(key)) cur = 'USD';
+    }
+  }
+  if (!cur) cur = account ? account.currency : 'VES';
+  if (!account) account = accs.find(a => a.currency === cur && (a.type === 'banco' || a.type === 'billetera')) || accs.find(a => a.currency === cur);
+  if (account) out.accountId = account.id;
+  // Fecha dd/mm/aa o dd-mm-aaaa
+  const d = raw.match(/\b(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})\b/);
+  if (d) {
+    const y = d[3].length === 2 ? 2000 + Number(d[3]) : Number(d[3]);
+    const iso = `${y}-${String(d[2]).padStart(2, '0')}-${String(d[1]).padStart(2, '0')}`;
+    if (/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(iso) && iso <= todayISO()) out.date = iso;
+  }
+  // Referencia y comercio
+  const r = raw.match(/\bref(?:erencia)?\.?\s*(?:n[°ºo]\.?|#|:)?\s*:?\s*(\d{4,})/i);
+  out.ref = r ? r[1] : null;
+  let merchant = (raw.match(/\ben\s+([A-Z0-9][A-Z0-9 .&'*-]{2,30}?)(?=\s+(?:el|El|EL|con|CON|ref|Ref|REF|por|POR|a las|\d{1,2}[/-])|[.,;:]|$)/) || [])[1] || '';
+  merchant = merchant.replace(/\s+(TDD|TDC|TARJETA|CON SU).*$/i, '').trim();
+  const kind = /pago ?movil/.test(t) ? 'Pago móvil' : /transferencia|transferiste/.test(t) ? 'Transferencia' : /compra|consumo|purchase/.test(t) ? 'Compra' : '';
+  const platform = (BANKS.find(([k, w]) => ['binance', 'zinli', 'paypal', 'wally', 'zelle', 'reserve', 'airtm', 'kontigo'].includes(k) && w.some(x => t.includes(x))) || [])[0];
+  let who = merchant && !/^(SU|LA|EL|USD|BS)\b/.test(merchant) ? cap(merchant.toLowerCase()) : '';
+  if (!who) {
+    const cp = raw.match(/\b(?:de|a|from|to)\s+([A-Za-zÁÉÍÓÚÑáéíóúñ][\wÁÉÍÓÚÑáéíóúñ]*(?:\s[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+)?)/);
+    if (cp && !/^(su|la|el|los|las|nomina|concepto|usd|bs|binance|zinli)$/i.test(cp[1])) who = cp[1];
+  }
+  const label = kind === 'Compra' && who ? '' : (kind || (platform ? cap(platform) : ''));
+  out.note = [label, who].filter(Boolean).join(' · ') + (out.ref ? `${label || who ? ' · ' : ''}Ref ${out.ref}` : '');
+  if (!out.note) out.note = raw.slice(0, 60);
+  // Categoría: por comercio conocido, si no por palabras generales
+  const cats = state.categories.filter(c => c.type === out.type);
+  const findCat = key => cats.find(c => { const n = norm(c.name); return n === key || n.includes(key); });
+  for (const [key, words] of Object.entries(MERCHANT_KEYWORDS)) {
+    if (words.some(w => t.includes(w))) { const c = findCat(key); if (c) { out.categoryId = c.id; break; } }
+  }
+  if (!out.categoryId) {
+    const direct = cats.find(c => t.includes(norm(c.name)));
+    if (direct) out.categoryId = direct.id;
+    else for (const [key, words] of Object.entries(KEYWORDS)) {
+      if (words.some(w => new RegExp(`\\b${w}(s|es)?\\b`).test(t))) { const c = cats.find(c => { const n = norm(c.name); return n === key || n.includes(key) || words.includes(n); }); if (c) { out.categoryId = c.id; break; } }
+    }
+  }
+  return out;
+}
+
 function quickSubmit(text) {
-  if (!text.trim()) { toast('Escribe o dicta algo como "gasté 5 dólares en comida"'); return; }
-  const p = parseQuick(text);
-  openTxForm(null, p);
+  if (!text.trim()) { toast('Escribe, dicta o pega una notificación'); return; }
+  if (looksLikeNotification(text)) {
+    const p = parseNotification(text);
+    if (!(p.amount > 0)) { toast('No encontré el monto en ese mensaje'); }
+    if (p.ref && state.txs.some(x => (x.note || '').includes(`Ref ${p.ref}`)) &&
+      !confirm(`Ya registraste un movimiento con la referencia ${p.ref}. ¿Registrarlo de nuevo?`)) return;
+    const { ref, ...prefill } = p;
+    openTxForm(null, prefill);
+  } else {
+    openTxForm(null, parseQuick(text));
+  }
+  const q = $('#quickText'); if (q) q.value = '';
+}
+
+async function pasteNotification() {
+  try {
+    if (!navigator.clipboard?.readText) throw new Error('sin portapapeles');
+    const txt = await navigator.clipboard.readText();
+    if (!txt || !txt.trim()) { toast('El portapapeles está vacío'); return; }
+    const q = $('#quickText'); if (q) q.value = txt;
+    quickSubmit(txt);
+  } catch (e) {
+    const q = $('#quickText');
+    if (q) q.focus();
+    toast('Mantén presionado el campo y toca "Pegar"');
+  }
+}
+
+/* ---- Ajustar saldo al real ---- */
+
+function openAdjustForm(a) {
+  const current = accountBalance(a.id);
+  const credit = a.type === 'credito';
+  openSheet({
+    title: `Ajustar ${a.name}`,
+    body: `<div class="card" style="background:var(--surface-2)"><div class="kv" style="grid-template-columns:1fr 1fr">
+        <div><div class="k">${credit ? 'Deuda en la app' : 'Saldo en la app'}</div><div class="v">${esc(money(credit ? -current : current, a.currency))}</div></div>
+        <div><div class="k">Diferencia</div><div class="v" id="adjDiff">—</div></div></div></div>
+      <div class="field"><label for="fReal">${credit ? 'Deuda real que ves en el banco' : 'Saldo real que ves en el banco / app'} (${esc(CUR[a.currency]?.sym || a.currency)})</label>
+        <input id="fReal" name="real" inputmode="decimal" autocomplete="off" placeholder="${esc(amountForInput(Math.abs(current)))}"></div>
+      <div class="field-help">La diferencia se guarda como <b>ajuste de saldo</b>: corrige la cuenta, pero no cuenta como gasto ni ingreso en tus reportes. Si sabes en qué se fue, mejor regístralo como gasto.</div>`,
+    submitLabel: 'Ajustar',
+    onOpen(form) {
+      const upd = () => {
+        const v = parseAmount(form.real.value);
+        const target = credit ? -v : v;
+        const diff = v >= 0 && form.real.value.trim() ? round2(target - current) : null;
+        const el = $('#adjDiff', form);
+        el.textContent = diff == null ? '—' : signed(diff, a.currency);
+        el.className = 'v ' + (diff > 0 ? 'pos' : diff < 0 ? 'neg' : '');
+      };
+      form.real.addEventListener('input', upd);
+      form.real.focus();
+    },
+    onSubmit(form) {
+      const v = parseAmount(form.real.value);
+      if (!form.real.value.trim() || !(v >= 0)) return 'Escribe el saldo real.';
+      const diff = round2((credit ? -v : v) - current);
+      if (diff === 0) { toast('La cuenta ya está cuadrada'); return; }
+      state.txs.push({ id: uid(), type: 'ajuste', amount: diff, currency: a.currency, usd: toUSD(diff, a.currency), date: todayISO(),
+        accountId: a.id, categoryId: null, toAccountId: null, toAmount: null, note: 'Saldo cuadrado con el banco', createdAt: Date.now() });
+      save(); render(); toast(`Ajustado: ${signed(diff, a.currency)}`);
+    },
+  });
+}
+
+function openAdjustTx(t) {
+  openSheet({
+    title: 'Ajuste de saldo', submitLabel: 'Cerrar', noCancel: true,
+    body: `<div class="card hero" style="background:var(--surface-2)"><div class="label">${esc(accName(t.accountId))}</div>
+      <div class="big ${t.amount > 0 ? 'pos' : ''}">${esc(signed(t.amount, t.currency))}</div>
+      <div class="sub">${esc(dayLabel(t.date))} · no cuenta en reportes</div></div>`,
+    danger: { label: 'Eliminar ajuste', onClick() {
+      if (!confirm('¿Eliminar este ajuste? El saldo de la cuenta volverá a como estaba.')) return false;
+      state.txs = state.txs.filter(x => x.id !== t.id); save(); render(); toast('Ajuste eliminado');
+    } },
+  });
+}
+
+function openAdjustPicker() {
+  const accs = state.accounts.filter(a => !isApartado(a));
+  openSheet({
+    title: 'Cuadrar saldos', submitLabel: 'Listo', noCancel: true,
+    body: `<p class="hint" style="margin-top:0">Elige la cuenta y escribe el saldo real que ves en tu banco o billetera.</p>
+      <div class="card list-card" style="background:var(--surface-2)">${accs.map(a => `<button type="button" class="row" data-adjust="${esc(a.id)}">
+        <span class="tx-icon" aria-hidden="true">${esc(a.icon || ACCOUNT_TYPES[a.type]?.icon || '')}</span>
+        <span class="grow"><span class="title">${esc(a.name)}</span></span>
+        <span class="end">${esc(money(accountBalance(a.id), a.currency))}</span></button>`).join('')}</div>`,
+    onOpen(form) {
+      form.querySelectorAll('[data-adjust]').forEach(b => b.addEventListener('click', () => { closeSheet(); openAdjustForm(acc(b.dataset.adjust)); }));
+    },
+  });
 }
 
 let recognition = null;
@@ -1215,12 +1414,13 @@ function openAccountForm(a, { goal = false } = {}) {
       if (isNew) state.accounts.push({ id: uid(), ...rec }); else Object.assign(acc(a.id), rec);
       save(); render(); toast(isNew ? (isGoal ? 'Meta creada' : 'Cuenta agregada') : 'Guardado');
     },
-    danger: isNew ? null : { label: isGoal ? 'Eliminar meta' : 'Eliminar cuenta', onClick() {
+    danger: isNew ? null : [{ label: isGoal ? 'Ajustar monto apartado' : a.type === 'credito' ? 'Ajustar a la deuda real' : 'Ajustar al saldo real', primary: true, onClick() { closeSheet(); openAdjustForm(acc(a.id)); return false; } },
+      { label: isGoal ? 'Eliminar meta' : 'Eliminar cuenta', onClick() {
       const n = state.txs.filter(t => t.accountId === a.id || t.toAccountId === a.id).length;
       if (n) { alert(`Tiene ${n} movimiento${n === 1 ? '' : 's'}. Elimínalos antes de borrarla.`); return false; }
       if (!confirm(`¿Eliminar "${a.name}"?`)) return false;
       state.accounts = state.accounts.filter(x => x.id !== a.id); save(); render(); toast('Eliminada');
-    } },
+    } }],
   });
 }
 
@@ -1416,7 +1616,9 @@ document.addEventListener('click', e => {
     case 'next-month': ui.month = shiftMonth(ui.month, 1); render(); break;
     case 'this-month': ui.month = monthOf(todayISO()); render(); break;
     case 'new-tx': openTxForm(null); break;
-    case 'edit-tx': openTxForm(state.txs.find(t => t.id === id)); break;
+    case 'edit-tx': { const t = state.txs.find(x => x.id === id); if (t && t.type === 'ajuste') openAdjustTx(t); else openTxForm(t); break; }
+    case 'paste-notif': pasteNotification(); break;
+    case 'adjust-picker': openAdjustPicker(); break;
     case 'filter': ui.filter = el.dataset.filter; render(); break;
     case 'disp-cur': state.settings.displayCurrency = el.dataset.cur; save(); render(); break;
     case 'refresh-rates': fetchRates(); break;

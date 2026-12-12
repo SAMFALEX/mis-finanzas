@@ -436,3 +436,6 @@ dialog::backdrop { background: rgb(0 0 0 / .6); -webkit-backdrop-filter: blur(4p
 #toast { background: var(--accent); color: var(--on-accent); }
 .fill { background: var(--series-1); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+.paste-btn { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 14px; padding: 11px; }
+.paste-btn svg { width: 18px; height: 18px; flex: none; }
