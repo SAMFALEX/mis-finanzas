@@ -1,6 +1,6 @@
 // Service worker: permite abrir la app sin internet.
 // Al publicar cambios, sube el número de versión para que el iPhone descargue lo nuevo.
-const CACHE = 'mis-finanzas-v1.0.0';
+const CACHE = 'mis-finanzas-v2.0.0';
 const ASSETS = [
   './',
   './index.html',
