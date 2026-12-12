@@ -1,11 +1,11 @@
 'use strict';
 
 /* =========================================================
-   Mis Finanzas — PWA de finanzas personales (v2, multimoneda)
+   Gestión y Finanzas — PWA de finanzas personales (v2, multimoneda)
    Todos los datos se guardan en este dispositivo (localStorage).
    ========================================================= */
 
-const APP_VERSION = '2.0.0';
+const APP_VERSION = '2.1.0';
 const STORE_KEY = 'misFinanzas.v1'; // misma clave: los datos de la v1 se migran solos
 const RATES_URL = { dolares: 'https://ve.dolarapi.com/v1/dolares', euros: 'https://ve.dolarapi.com/v1/euros' };
 const RATES_MAX_AGE = 3 * 3600e3; // actualizar tasas si tienen más de 3 horas
@@ -825,7 +825,7 @@ function viewAjustes() {
 
   <div class="section-title">Zona de peligro</div>
   <button type="button" class="btn danger" data-action="reset-all">Borrar todos mis datos</button>
-  <p class="foot">Mis Finanzas · versión ${APP_VERSION}<br>${state.txs.length} movimientos guardados</p>`;
+  <p class="foot">Gestión y Finanzas · versión ${APP_VERSION}<br>${state.txs.length} movimientos guardados</p>`;
 }
 
 const VIEWS = { inicio: viewInicio, movimientos: viewMovimientos, reportes: viewReportes, planes: viewPlanes, cuentas: viewCuentas, ajustes: viewAjustes };
@@ -1389,7 +1389,7 @@ function importJSON(file) {
       if (!confirm(`Este respaldo tiene ${n} movimiento${n === 1 ? '' : 's'}. Va a REEMPLAZAR todos tus datos actuales. ¿Continuar?`)) return;
       const { app, exportedAt, ...rest } = obj;
       state = normalize(rest); save(); ui.tab = 'inicio'; render(); toast('Datos restaurados');
-    } catch (e) { alert('Ese archivo no parece un respaldo de Mis Finanzas.'); }
+    } catch (e) { alert('Ese archivo no parece un respaldo de Gestión y Finanzas.'); }
   };
   reader.readAsText(file);
 }
